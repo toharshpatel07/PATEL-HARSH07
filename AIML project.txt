@@ -1,0 +1,307 @@
+"""
+app.py - EduPredict AI — Main Flask Application
+"""
+
+import json
+import os
+
+from flask import Flask, render_template, request, jsonify
+from flask_cors import CORS
+
+from database.db import (
+    init_db, get_all_students, get_student_by_id,
+    add_student, update_student, delete_student,
+    get_records_for_student, add_academic_record,
+    save_prediction, get_predictions, get_dashboard_stats,
+)
+from models.ml_model import predict, train_models, get_model_meta, get_feature_importance
+
+# ---------------------------------------------------------------------------
+# App setup
+# ---------------------------------------------------------------------------
+
+app = Flask(__name__)
+CORS(app)
+app.config["JSON_SORT_KEYS"] = False
+
+
+# ---------------------------------------------------------------------------
+# Page routes (SSR templates)
+# ---------------------------------------------------------------------------
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/dashboard")
+def dashboard():
+    return render_template("dashboard.html")
+
+
+@app.route("/students")
+def students_page():
+    return render_template("students.html")
+
+
+@app.route("/predict")
+def predict_page():
+    return render_template("predict.html")
+
+
+@app.route("/history")
+def history_page():
+    return render_template("history.html")
+
+
+# ---------------------------------------------------------------------------
+# API – Students
+# ---------------------------------------------------------------------------
+
+@app.route("/api/students", methods=["GET"])
+def api_get_students():
+    page     = int(request.args.get("page", 1))
+    per_page = int(request.args.get("per_page", 20))
+    search   = request.args.get("search", "").strip() or None
+    dept     = request.args.get("department", "").strip() or None
+
+    students, total = get_all_students(page=page, per_page=per_page, search=search, dept=dept)
+    return jsonify({
+        "students": students,
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "pages": (total + per_page - 1) // per_page,
+    })
+
+
+@app.route("/api/students/<student_id>", methods=["GET"])
+def api_get_student(student_id):
+    student = get_student_by_id(student_id)
+    if not student:
+        return jsonify({"error": "Student not found"}), 404
+    records     = get_records_for_student(student_id)
+    predictions = get_predictions(student_id=student_id, limit=10)
+    return jsonify({
+        "student": student,
+        "academic_records": records,
+        "predictions": predictions,
+    })
+
+
+@app.route("/api/students", methods=["POST"])
+def api_add_student():
+    data = request.get_json(force=True)
+    required = ["student_id", "name", "age", "gender", "department", "year_of_study"]
+    for field in required:
+        if field not in data:
+            return jsonify({"error": f"Missing field: {field}"}), 400
+    try:
+        add_student({
+            "student_id":    data["student_id"],
+            "name":          data["name"],
+            "age":           int(data["age"]),
+            "gender":        data["gender"],
+            "department":    data["department"],
+            "year_of_study": int(data["year_of_study"]),
+            "email":         data.get("email", ""),
+            "phone":         data.get("phone", ""),
+        })
+        return jsonify({"message": "Student added successfully", "student_id": data["student_id"]}), 201
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/students/<student_id>", methods=["PUT"])
+def api_update_student(student_id):
+    if not get_student_by_id(student_id):
+        return jsonify({"error": "Student not found"}), 404
+    data = request.get_json(force=True)
+    update_student(student_id, {
+        "name":          data.get("name"),
+        "age":           int(data.get("age", 18)),
+        "gender":        data.get("gender"),
+        "department":    data.get("department"),
+        "year_of_study": int(data.get("year_of_study", 1)),
+        "email":         data.get("email", ""),
+        "phone":         data.get("phone", ""),
+    })
+    return jsonify({"message": "Student updated successfully"})
+
+
+@app.route("/api/students/<student_id>", methods=["DELETE"])
+def api_delete_student(student_id):
+    if not get_student_by_id(student_id):
+        return jsonify({"error": "Student not found"}), 404
+    delete_student(student_id)
+    return jsonify({"message": "Student deleted successfully"})
+
+
+# ---------------------------------------------------------------------------
+# API – Academic records
+# ---------------------------------------------------------------------------
+
+@app.route("/api/students/<student_id>/records", methods=["POST"])
+def api_add_record(student_id):
+    if not get_student_by_id(student_id):
+        return jsonify({"error": "Student not found"}), 404
+    data = request.get_json(force=True)
+    add_academic_record({
+        "student_id":          student_id,
+        "semester":            int(data.get("semester", 1)),
+        "attendance_pct":      float(data.get("attendance_pct", 75)),
+        "assignments_avg":     float(data.get("assignments_avg", 70)),
+        "midterm_score":       float(data.get("midterm_score", 70)),
+        "final_score":         float(data.get("final_score", 0)) if data.get("final_score") else None,
+        "study_hours_per_day": float(data.get("study_hours_per_day", 3)),
+        "extracurricular":     int(data.get("extracurricular", 0)),
+        "part_time_job":       int(data.get("part_time_job", 0)),
+    })
+    return jsonify({"message": "Academic record added"}), 201
+
+
+# ---------------------------------------------------------------------------
+# API – Predictions
+# ---------------------------------------------------------------------------
+
+@app.route("/api/predict", methods=["POST"])
+def api_predict():
+    data = request.get_json(force=True)
+
+    student_id = data.get("student_id")
+    if not student_id:
+        return jsonify({"error": "student_id is required"}), 400
+    if not get_student_by_id(student_id):
+        return jsonify({"error": "Student not found"}), 404
+
+    features = {
+        "attendance_pct":      float(data.get("attendance_pct", 75)),
+        "assignments_avg":     float(data.get("assignments_avg", 70)),
+        "midterm_score":       float(data.get("midterm_score", 70)),
+        "study_hours_per_day": float(data.get("study_hours_per_day", 3)),
+        "extracurricular":     int(data.get("extracurricular", 0)),
+        "part_time_job":       int(data.get("part_time_job", 0)),
+        "year_of_study":       int(data.get("year_of_study", 1)),
+    }
+
+    result = predict(features)
+
+    pred_id = save_prediction({
+        "student_id":      student_id,
+        "predicted_grade": result["predicted_grade"],
+        "predicted_score": result["predicted_score"],
+        "risk_level":      result["risk_level"],
+        "confidence":      result["confidence"],
+        "features_used":   json.dumps(features),
+        "recommendation":  result["recommendation"],
+    })
+
+    return jsonify({"prediction_id": pred_id, **result})
+
+
+@app.route("/api/predict/batch", methods=["POST"])
+def api_predict_batch():
+    """Predict for all students who have academic records but no recent prediction."""
+    from database.db import get_connection
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT s.student_id, s.year_of_study,
+               AVG(r.attendance_pct)      AS attendance_pct,
+               AVG(r.assignments_avg)     AS assignments_avg,
+               AVG(r.midterm_score)       AS midterm_score,
+               AVG(r.study_hours_per_day) AS study_hours_per_day,
+               MAX(r.extracurricular)     AS extracurricular,
+               MAX(r.part_time_job)       AS part_time_job
+        FROM   students s
+        JOIN   academic_records r ON r.student_id = s.student_id
+        GROUP  BY s.student_id
+    """)
+    rows = [dict(r) for r in cur.fetchall()]
+    conn.close()
+
+    results = []
+    for row in rows:
+        student_id = row.pop("student_id")
+        year       = row.pop("year_of_study")
+        features   = {**row, "year_of_study": year}
+        result     = predict(features)
+        pred_id    = save_prediction({
+            "student_id":      student_id,
+            "predicted_grade": result["predicted_grade"],
+            "predicted_score": result["predicted_score"],
+            "risk_level":      result["risk_level"],
+            "confidence":      result["confidence"],
+            "features_used":   json.dumps(features),
+            "recommendation":  result["recommendation"],
+        })
+        results.append({"student_id": student_id, "prediction_id": pred_id, **result})
+
+    return jsonify({"batch_predictions": results, "count": len(results)})
+
+
+@app.route("/api/predictions", methods=["GET"])
+def api_get_predictions():
+    student_id = request.args.get("student_id")
+    limit      = int(request.args.get("limit", 50))
+    preds      = get_predictions(student_id=student_id, limit=limit)
+    return jsonify({"predictions": preds, "count": len(preds)})
+
+
+# ---------------------------------------------------------------------------
+# API – Dashboard / Analytics
+# ---------------------------------------------------------------------------
+
+@app.route("/api/dashboard/stats", methods=["GET"])
+def api_dashboard_stats():
+    stats = get_dashboard_stats()
+    return jsonify(stats)
+
+
+# ---------------------------------------------------------------------------
+# API – ML Model management
+# ---------------------------------------------------------------------------
+
+@app.route("/api/model/info", methods=["GET"])
+def api_model_info():
+    meta       = get_model_meta()
+    importance = get_feature_importance()
+    return jsonify({"metadata": meta, "feature_importance": importance})
+
+
+@app.route("/api/model/retrain", methods=["POST"])
+def api_retrain():
+    meta = train_models()
+    return jsonify({"message": "Model retrained successfully", "metadata": meta})
+
+
+# ---------------------------------------------------------------------------
+# Error handlers
+# ---------------------------------------------------------------------------
+
+@app.errorhandler(404)
+def not_found(e):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Not found"}), 404
+    return render_template("index.html"), 404
+
+
+@app.errorhandler(500)
+def server_error(e):
+    return jsonify({"error": "Internal server error", "detail": str(e)}), 500
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    print("=" * 60)
+    print("  EduPredict AI — Starting up")
+    print("=" * 60)
+    init_db()
+    # Pre-load / train models at startup
+    from models.ml_model import load_models
+    load_models()
+    print("[APP] Ready at http://localhost:5000")
+    app.run(host="0.0.0.0", port=5000, debug=True, use_reloader=False)
